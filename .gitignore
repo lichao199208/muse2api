@@ -24,3 +24,7 @@ Thumbs.db
 
 # logs
 *.log
+
+# vendored deps & env backups
+.deps/
+.env.bak*

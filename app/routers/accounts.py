@@ -222,9 +222,20 @@ async def batch_accounts(body: BatchBody, request: Request):
                 pool_store.delete(aid)
                 affected += 1
             elif body.action == "credits":
-                # quota panel via CDP is P3; mark checked only
+                # Read real quota via the engine (protocol mode now supports it
+                # through the muse.ai server action; CDP mode scrapes the panel).
+                from app.muse_engine.service import quota as engine_quota
+                q = await asyncio.to_thread(engine_quota, aid)
                 affected += 1
-                invalid += 1
+                if isinstance(q, dict) and q.get("found"):
+                    valid += 1
+                    pct = q.get("weekly_used_pct")
+                    try:
+                        pool_store.update(aid, ok=True, checked=True, credits=pct)
+                    except Exception:
+                        pass
+                else:
+                    invalid += 1
             elif body.action in ("check", "reset"):
                 r = test_account_session(aid)
                 affected += 1
@@ -365,14 +376,21 @@ async def account_quota(aid: str, request: Request):
         pool_store.update(aid, quota=q, checked=True)
     except Exception:  # noqa: BLE001
         pass
-    return {
+    degraded = isinstance(q, dict) and q.get("found") is False
+    result = {
         "ok": True,
         "id": aid,
-        "found": bool(q),
+        "found": bool(q) and not degraded,
         "quota": q,
         "cached": False,
-        "message": "" if q else "额度面板未读到有效用量",
+        "error": (q.get("message") or q.get("reason")) if degraded else None,
+        "message": (q.get("message") or "额度面板未读到有效用量") if degraded else "",
     }
+    # 前端 toast 从顶层读 plan/weekly_used_pct，平铺一份兼容现有 app.js
+    if not degraded and isinstance(q, dict):
+        result["plan"] = q.get("plan")
+        result["weekly_used_pct"] = q.get("weekly_used_pct")
+    return result
 
 
 @router.post("/{aid}/check")

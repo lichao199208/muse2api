@@ -17,10 +17,11 @@ from typing import Any, Iterator
 
 from app.muse_engine.engine import (
     MuseEngine,
+    MuseAuthError,
     MuseGenerationError,
     MAX_REFERENCE_IMAGES,
 )
-from app.muse_engine.protocol_client import HatchProtocolClient
+from app.muse_engine.protocol_client import HatchProtocolClient, USER_AGENT
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 WEBP_RIFF = b"RIFF"
@@ -425,6 +426,10 @@ class ProtocolEngine:
                         "delta.tool_done",
                         "delta.placeholder",
                     ):
+                        # 共享 Noise 流里会飘过其它请求(node_id)的媒体事件，
+                        # 媒体候选必须只认自己的，否则会认领上一个请求的残留成品 -> 串图
+                        if not ours:
+                            continue
                         before = len(candidates)
                         _media_candidates(payload, candidates)
                         if name == "delta.presentation" and len(candidates) > before:
@@ -433,16 +438,16 @@ class ProtocolEngine:
                                 client._mark("first_event")
                                 note("first_event", node_id=node_id, kind="presentation")
                     if name == "delta.message_done":
+                        if not ours:
+                            continue
                         status = payload.get("status")
-                        if ours and status not in (None, "completed"):
+                        if status not in (None, "completed"):
                             raise MuseGenerationError(f"Muse generation failed: {status}")
-                        if ours or (expect is not None and (presentation_ready or candidates)):
-                            if status in (None, "completed") or not ours:
-                                done = payload
-                                done_at = time.monotonic()
-                                note("message_done", node_id=node_id, ours=ours)
-                                if on_progress:
-                                    on_progress(85)
+                        done = payload
+                        done_at = time.monotonic()
+                        note("message_done", node_id=node_id, ours=ours)
+                        if on_progress:
+                            on_progress(85)
                     if name == "delta.message_removed" and ours:
                         raise MuseGenerationError("Muse removed the generation before completion")
 
@@ -495,7 +500,10 @@ class ProtocolEngine:
                             "timeline": list(timeline or []),
                         }
                         return
-                    if done is not None and done_at is not None and time.monotonic() - done_at >= 12:
+                    # 视频是异步子任务，成品可能几十秒到几分钟后才推送；
+                    # 图片通常几十秒内完成。给视频一个长等待窗口（10 分钟），图片保持短窗口。
+                    _no_media_wait = 600 if expect == "video" else 12
+                    if done is not None and done_at is not None and time.monotonic() - done_at >= _no_media_wait:
                         raise MuseGenerationError(f"生成完成但未收到 {expect} 成品")
             raise MuseGenerationError("纯协议生成超时，未收到完整结果")
         except asyncio.TimeoutError:
@@ -681,4 +689,95 @@ class ProtocolEngine:
                 out["converted_from"] = converted_from
                 out["source_mime"] = converted_from
             return out
+
+    def quota(self, cookies: dict, expires: dict | None = None,
+              account_id: str | None = None) -> dict:
+        """Read one account's quota via muse.ai's Next.js server action.
+
+        The CDP engine clicked through the Settings menu and scraped the DOM;
+        the same data is available over HTTP as a React Server Component stream
+        returned by a server action POST to '/'. No browser needed.
+        """
+        import requests
+        from app.muse_engine.browser_proxy import request_proxy_context
+
+        QUOTA_ACTION = "40b8543b16fd341fb0eabb78dda06647b09e0e8472"
+        headers = {
+            "Cookie": "; ".join(f"{k}={v}" for k, v in (cookies or {}).items() if v),
+            "User-Agent": USER_AGENT,
+            "Accept": "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": QUOTA_ACTION,
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        proxy = None
+        if account_id:
+            try:
+                from app.pool import store as pool_store
+                row = pool_store.get(str(account_id)) or {}
+                raw = row.get("proxy_json")
+                if raw:
+                    proxy = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:
+                proxy = None
+        try:
+            with request_proxy_context(proxy) as options:
+                response = requests.post(
+                    "https://muse.ai/", headers=headers, data="[]",
+                    timeout=30, allow_redirects=False, **options,
+                )
+        except requests.RequestException as exc:
+            raise MuseGenerationError(
+                f"额度请求网络失败 ({type(exc).__name__})"
+            ) from None
+        if response.status_code == 401:
+            raise MuseAuthError("额度读取会话认证失败 (HTTP 401)")
+        if response.status_code != 200:
+            raise MuseGenerationError(f"额度请求 HTTP {response.status_code}")
+        # RSC stream: lines like '1:{"success":true,"subscription":{...}}'
+        payload = None
+        for line in response.text.splitlines():
+            if ":" not in line:
+                continue
+            raw = line.split(":", 1)[1].strip()
+            if not raw.startswith("{"):
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("success") and "subscription" in obj:
+                payload = obj["subscription"]
+                break
+        if not payload:
+            return {
+                "found": False,
+                "reason": "no_subscription_in_response",
+                "message": "额度响应里没有订阅数据（登录态可能已失效）",
+            }
+        usage = payload.get("usage") or {}
+        tier = payload.get("tier") or {}
+        pct = usage.get("percentUsed")
+        out: dict = {
+            "found": pct is not None,
+            "plan": payload.get("usageRowLabel") or tier.get("name") or payload.get("subscriptionType"),
+            "weekly_used_pct": pct,
+            "quota_status": usage.get("quotaStatus"),
+            "tier_code": tier.get("tierCode"),
+            "is_paid": bool(tier.get("isPaid")),
+            "status_subtitle": payload.get("statusSubtitle"),
+            "usage_row_value": payload.get("usageRowValueLabel"),
+            "topup_balance": payload.get("topupBalance"),
+            "topup_total": payload.get("topupTotal"),
+            "topup_row_label": payload.get("topupRowLabel"),
+            "topup_row_value": payload.get("topupRowValueLabel"),
+            "reset_at": usage.get("resetsAt"),
+        }
+        if pct is None:
+            out["message"] = "额度响应缺少 percentUsed"
+        return out
 
